@@ -132,9 +132,16 @@ def update_score(
     "/scores/{score_id}/annotations",
     tags=["annotations"],
 )
-def read_annotations(score_id: str, db_path: Path = Depends(db_dependency)):
+def read_annotations(
+    score_id: str,
+    revision: int | None = Query(default=None, ge=1),
+    db_path: Path = Depends(db_dependency),
+):
     _score_or_404(score_id, db_path)
-    return db.get_annotations(db_path, score_id)
+    try:
+        return db.get_annotations(db_path, score_id, revision=revision)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"版本 {revision} 不存在")
 
 
 @app.get(

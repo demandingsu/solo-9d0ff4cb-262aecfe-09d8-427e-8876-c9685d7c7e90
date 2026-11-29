@@ -4,6 +4,13 @@ Every score edit inserts a new revision snapshot.  Annotations live in their
 own table keyed by the *current* occurrence id; when an edit removes an
 occurrence, its annotation is moved row-for-row into ``removed_annotations``
 and is never re-attached automatically if the edit is later reverted.
+
+Each annotation write (create *and* update) also appends an immutable row to
+``annotation_versions`` tagged with the revision it applied to.  Reading the
+current revision uses the live ``annotations`` table (latest text); reading an
+older revision replays the versions written at or before that revision, so an
+old order shows the text it had then, never annotations added afterwards, and
+still shows annotations that a later edit removed.
 """
 
 from __future__ import annotations
@@ -68,6 +75,22 @@ CREATE TABLE IF NOT EXISTS removed_annotations (
     removed_at        TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS annotation_versions (
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    score_id        TEXT NOT NULL REFERENCES scores(id) ON DELETE CASCADE,
+    annotation_id   TEXT NOT NULL,
+    occurrence_id   TEXT NOT NULL,
+    measure_id      TEXT NOT NULL,
+    text            TEXT NOT NULL,
+    base_revision   INTEGER,
+    created_revision INTEGER NOT NULL,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    revision        INTEGER NOT NULL,
+    event           TEXT NOT NULL,
+    recorded_at     TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS submissions (
     id                TEXT PRIMARY KEY,
     score_id          TEXT NOT NULL REFERENCES scores(id) ON DELETE CASCADE,
@@ -83,6 +106,8 @@ CREATE INDEX IF NOT EXISTS idx_annotations_score
     ON annotations(score_id);
 CREATE INDEX IF NOT EXISTS idx_removed_score
     ON removed_annotations(score_id, removed_revision);
+CREATE INDEX IF NOT EXISTS idx_annotation_versions_score
+    ON annotation_versions(score_id, revision, seq);
 CREATE INDEX IF NOT EXISTS idx_revisions_score
     ON revisions(score_id, revision);
 """
@@ -120,9 +145,101 @@ def init_db(path: str | Path) -> None:
     try:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _backfill_annotation_versions(conn)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
     finally:
         conn.close()
     _initialized.add(target)
+
+
+def _backfill_annotation_versions(conn: sqlite3.Connection) -> None:
+    """Seed version history for databases created before it existed.
+
+    Only runs when the history table is completely empty.  Live annotations
+    that were never edited are placed at their creation revision; ones whose
+    earlier text was overwritten before history existed are placed at the
+    score's current revision so no old revision invents a text it never had.
+    Removed-ledger rows are placed at the revision just before their removal
+    so old-order reads can still find them.
+    """
+
+    if conn.execute("SELECT 1 FROM annotation_versions LIMIT 1").fetchone() is not None:
+        return
+    rows = conn.execute(
+        "SELECT a.*, s.current_revision AS score_current_revision"
+        " FROM annotations a JOIN scores s ON s.id = a.score_id"
+        " ORDER BY a.created_at, a.id"
+    ).fetchall()
+    for row in rows:
+        # A row edited before history existed has an unknown timeline, so its
+        # only safe placement is the score's current revision; an unedited row
+        # can honestly be placed at the revision it was created in.
+        never_edited = row["created_at"] == row["updated_at"]
+        revision = (
+            row["created_revision"]
+            if never_edited
+            else row["score_current_revision"]
+        )
+        conn.execute(
+            "INSERT INTO annotation_versions"
+            " (score_id, annotation_id, occurrence_id, measure_id, text,"
+            "  base_revision, created_revision, created_at, updated_at,"
+            "  revision, event, recorded_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'created', ?)",
+            (
+                row["score_id"],
+                row["id"],
+                row["occurrence_id"],
+                row["measure_id"],
+                row["text"],
+                row["base_revision"],
+                row["created_revision"],
+                row["created_at"],
+                row["updated_at"],
+                revision,
+                row["updated_at"],
+            ),
+        )
+    removed = conn.execute(
+        "SELECT * FROM removed_annotations ORDER BY removed_revision, removed_at, id"
+    ).fetchall()
+    for row in removed:
+        # Best-effort reconstruction for legacy rows: they existed in the
+        # revision before the edit that removed them, and disappear from the
+        # removal revision onwards.
+        revision = max(1, row["removed_revision"] - 1)
+        base = (
+            row["score_id"],
+            row["annotation_id"],
+            row["occurrence_id"],
+            row["measure_id"],
+            row["text"],
+        )
+        conn.execute(
+            "INSERT INTO annotation_versions"
+            " (score_id, annotation_id, occurrence_id, measure_id, text,"
+            "  base_revision, created_revision, created_at, updated_at,"
+            "  revision, event, recorded_at)"
+            " VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'created', ?)",
+            base
+            + (revision, row["removed_at"], row["removed_at"], revision,
+               row["removed_at"]),
+        )
+        conn.execute(
+            "INSERT INTO annotation_versions"
+            " (score_id, annotation_id, occurrence_id, measure_id, text,"
+            "  base_revision, created_revision, created_at, updated_at,"
+            "  revision, event, recorded_at)"
+            " VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'removed', ?)",
+            base
+            + (revision, row["removed_at"], row["removed_at"],
+               row["removed_revision"], row["removed_at"]),
+        )
 
 
 @contextmanager
@@ -196,6 +313,83 @@ def _annotation_map(conn: sqlite3.Connection, score_id: str) -> dict[str, list[d
     result: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         result.setdefault(row["occurrence_id"], []).append(_row_to_annotation(row))
+    return result
+
+
+def _record_annotation_version(
+    conn: sqlite3.Connection,
+    row: dict[str, Any],
+    *,
+    revision: int,
+    event: str,
+    stamp: str,
+) -> None:
+    """Append an immutable snapshot of an annotation state at a revision."""
+
+    conn.execute(
+        "INSERT INTO annotation_versions"
+        " (score_id, annotation_id, occurrence_id, measure_id, text,"
+        "  base_revision, created_revision, created_at, updated_at,"
+        "  revision, event, recorded_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            row["score_id"],
+            row["id"],
+            row["occurrence_id"],
+            row["measure_id"],
+            row["text"],
+            row["base_revision"],
+            row["created_revision"],
+            row["created_at"],
+            row["updated_at"],
+            revision,
+            event,
+            stamp,
+        ),
+    )
+
+
+def _annotation_history_map(
+    conn: sqlite3.Connection, score_id: str, revision: int
+) -> dict[str, list[dict[str, Any]]]:
+    """Annotations as they stood at ``revision``, reconstructed from history.
+
+    Events after ``revision`` are ignored, so annotations added later never
+    appear.  The latest event per annotation id at or before ``revision`` wins,
+    carrying the text that was current then.  A ``removed`` event hides the
+    annotation, while its earlier versions remain readable for older revisions.
+    """
+
+    rows = conn.execute(
+        "SELECT * FROM annotation_versions"
+        " WHERE score_id = ? AND revision <= ?"
+        " ORDER BY revision, seq",
+        (score_id, revision),
+    ).fetchall()
+    latest: dict[str, sqlite3.Row] = {}
+    for row in rows:
+        latest[row["annotation_id"]] = row
+
+    items: list[dict[str, Any]] = []
+    for row in latest.values():
+        if row["event"] == "removed":
+            continue
+        items.append(
+            {
+                "id": row["annotation_id"],
+                "occurrence_id": row["occurrence_id"],
+                "measure_id": row["measure_id"],
+                "text": row["text"],
+                "base_revision": row["base_revision"],
+                "created_revision": row["created_revision"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+        )
+    items.sort(key=lambda item: (item["created_at"], item["id"]))
+    result: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        result.setdefault(item["occurrence_id"], []).append(item)
     return result
 
 
@@ -305,9 +499,14 @@ def get_performance(
         score = normalize_definition(
             json.loads(revision_row["definition"])
         )
-        annotations = (
-            _annotation_map(conn, score_id) if include_annotations else None
-        )
+        annotations = None
+        if include_annotations:
+            if target_revision == score_row["current_revision"]:
+                annotations = _annotation_map(conn, score_id)
+            else:
+                annotations = _annotation_history_map(
+                    conn, score_id, target_revision
+                )
         performance = build_performance(
             score,
             score_id=score_id,
@@ -411,6 +610,23 @@ def rescore(
             conn.execute(
                 "DELETE FROM annotations WHERE id = ?", (row["id"],)
             )
+            _record_annotation_version(
+                conn,
+                {
+                    "score_id": score_id,
+                    "id": row["id"],
+                    "occurrence_id": oid,
+                    "measure_id": row["measure_id"],
+                    "text": row["text"],
+                    "base_revision": row["base_revision"],
+                    "created_revision": row["created_revision"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                },
+                revision=new_revision,
+                event="removed",
+                stamp=stamp,
+            )
             removed.append(removed_row)
 
         performance = build_performance(
@@ -431,27 +647,43 @@ def rescore(
         }
 
 
-def get_annotations(path: str | Path, score_id: str) -> dict[str, Any]:
+def get_annotations(
+    path: str | Path,
+    score_id: str,
+    revision: int | None = None,
+) -> dict[str, Any]:
+    """Annotations for a revision.
+
+    The current revision reads the live table (latest text).  An older
+    revision is reconstructed from write history so later additions, edits,
+    and removals cannot leak backwards in time.
+    """
+
     conn = connect(path)
     try:
         score_row = _load_score(conn, score_id)
-        revision_row = _load_revision(conn, score_id, score_row["current_revision"])
+        target_revision = revision or score_row["current_revision"]
+        revision_row = _load_revision(conn, score_id, target_revision)
         score = normalize_definition(
             json.loads(revision_row["definition"])
         )
         occurrences = occurrence_map(score)
-        rows = conn.execute(
-            "SELECT * FROM annotations WHERE score_id = ? ORDER BY created_at, id",
-            (score_id,),
-        ).fetchall()
-        items = []
-        for row in rows:
-            item = _row_to_annotation(row)
-            item["occurrence"] = occurrences.get(row["occurrence_id"])
-            items.append(item)
+        if target_revision == score_row["current_revision"]:
+            rows = conn.execute(
+                "SELECT * FROM annotations WHERE score_id = ? ORDER BY created_at, id",
+                (score_id,),
+            ).fetchall()
+            items = [_row_to_annotation(row) for row in rows]
+        else:
+            history = _annotation_history_map(conn, score_id, target_revision)
+            items = [a for bucket in history.values() for a in bucket]
+            items.sort(key=lambda item: (item["created_at"], item["id"]))
+        for item in items:
+            item["occurrence"] = occurrences.get(item["occurrence_id"])
         return {
             "score_id": score_id,
-            "revision": score_row["current_revision"],
+            "revision": target_revision,
+            "is_current": target_revision == score_row["current_revision"],
             "count": len(items),
             "annotations": items,
         }
@@ -660,6 +892,23 @@ def submit_annotations(
             row = conn.execute(
                 "SELECT * FROM annotations WHERE id = ?", (annotation_id,)
             ).fetchone()
+            _record_annotation_version(
+                conn,
+                {
+                    "score_id": score_id,
+                    "id": row["id"],
+                    "occurrence_id": row["occurrence_id"],
+                    "measure_id": row["measure_id"],
+                    "text": row["text"],
+                    "base_revision": row["base_revision"],
+                    "created_revision": row["created_revision"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                },
+                revision=current_revision,
+                event=action,
+                stamp=stamp,
+            )
             accepted_item = _row_to_annotation(row)
             accepted_item["occurrence"] = payload
             accepted.append(
@@ -706,6 +955,7 @@ def reset_all(path: str | Path) -> None:
 
     with transaction(path) as conn:
         conn.execute("DELETE FROM submissions")
+        conn.execute("DELETE FROM annotation_versions")
         conn.execute("DELETE FROM removed_annotations")
         conn.execute("DELETE FROM annotations")
         conn.execute("DELETE FROM revisions")
@@ -769,5 +1019,12 @@ def seed_demo(path: str | Path) -> dict[str, Any]:
                  "label": "B 段（内层）"},
             ],
         ),
+    )
+    # Update a retained annotation at revision 2.  Reading revision 1 still
+    # shows the original wording; reading revision 2 shows this new wording.
+    submit_annotations(
+        path,
+        score_id,
+        [{"occurrence_id": first["occurrence_id"], "text": "开头再轻一点（修订）"}],
     )
     return score_detail(path, score_id)
